@@ -5486,6 +5486,10 @@ static Model LoadGLTF(const char *fileName)
           - Supports embedded (base64) or external textures
           - Supports PBR metallic/roughness flow, loads material textures, values and colors
                      PBR specular/glossiness flow and extended texture flows not supported
+                     Occlusion, roughness and metalness textures are loaded packed into a single
+                     MATERIAL_MAP_ORM texture (R: occlusion, G: roughness, B: metalness); when the
+                     glTF ORM convention is used (occlusion_texture and metallicRoughness_texture
+                     referencing the same image), the image is passed through with zero processing
           - Supports multiple meshes per model (every primitives is loaded as a separate mesh)
           - Supports basic animations
           - Transforms, including parent-child relations, are applied on the mesh data,
@@ -5626,42 +5630,86 @@ static Model LoadGLTF(const char *fileName)
                 model.materials[j].maps[MATERIAL_MAP_ALBEDO].color.b = (unsigned char)(data->materials[i].pbr_metallic_roughness.base_color_factor[2]*255);
                 model.materials[j].maps[MATERIAL_MAP_ALBEDO].color.a = (unsigned char)(data->materials[i].pbr_metallic_roughness.base_color_factor[3]*255);
 
-                // Load metallic/roughness texture
-                if (data->materials[i].pbr_metallic_roughness.metallic_roughness_texture.texture)
+                // Load packed ORM (occlusion/roughness/metalness) texture
+                // NOTE 1: glTF ORM convention (e.g. Blender exports) references one single image
+                // from both occlusion_texture (R channel) and metallicRoughness_texture (G/B channels);
+                // in that case the decoded image is already a packed ORM texture and it is uploaded
+                // as-is, without any per-pixel processing (zero-copy passthrough)
+                // NOTE 2: Assets providing occlusion and metallicRoughness as separate images are
+                // composed per-pixel into one packed ORM texture
+                // NOTE 3: Packed channel layout: R = ambient occlusion, G = roughness, B = metalness, A = 255
+                cgltf_texture_view *mrTex = &data->materials[i].pbr_metallic_roughness.metallic_roughness_texture;
+                cgltf_texture_view *ocTex = &data->materials[i].occlusion_texture;
+                bool hasMR = (mrTex->texture != NULL);
+                bool hasOcclusion = (ocTex->texture != NULL);
+
+                // Case A: occlusion and metallic/roughness reference the same image, ORM passthrough
+                if (hasMR && (!hasOcclusion || ((ocTex->texture->image == mrTex->texture->image) && (ocTex->texcoord == mrTex->texcoord))))
                 {
-                    Image imMetallicRoughness = LoadImageFromCgltfImage(data->materials[i].pbr_metallic_roughness.metallic_roughness_texture.texture->image, texPath);
-                    if (imMetallicRoughness.data != NULL)
+                    Image imORM = LoadImageFromCgltfImage(mrTex->texture->image, texPath);
+                    if (imORM.data != NULL)
                     {
-                        Image imMetallic = { 0 };
-                        Image imRoughness = { 0 };
+                        if ((imORM.format == PIXELFORMAT_UNCOMPRESSED_GRAYSCALE) || (imORM.format == PIXELFORMAT_UNCOMPRESSED_GRAY_ALPHA))
+                            TRACELOG(LOG_WARNING, "MODEL: [%s] Packed ORM texture is grayscale, roughness/metalness channels will collapse", fileName);
 
-                        imMetallic.data = RL_MALLOC(imMetallicRoughness.width*imMetallicRoughness.height);
-                        imRoughness.data = RL_MALLOC(imMetallicRoughness.width*imMetallicRoughness.height);
+                        model.materials[j].maps[MATERIAL_MAP_ORM].texture = LoadTextureFromImage(imORM);
+                        UnloadImage(imORM);
 
-                        imMetallic.width = imRoughness.width = imMetallicRoughness.width;
-                        imMetallic.height = imRoughness.height = imMetallicRoughness.height;
+                        TRACELOG(LOG_INFO, "MODEL: [%s] Material %i: ORM texture loaded packed (passthrough)", fileName, i);
+                    }
+                }
+                // Case B: occlusion and metallic/roughness reference different images, compose packed ORM
+                else if (hasMR || hasOcclusion)
+                {
+                    Image imOcclusion = { 0 };
+                    Image imMR = { 0 };
 
-                        imMetallic.format = imRoughness.format = PIXELFORMAT_UNCOMPRESSED_GRAYSCALE;
-                        imMetallic.mipmaps = imRoughness.mipmaps = 1;
+                    if (hasOcclusion)
+                    {
+                        imOcclusion = LoadImageFromCgltfImage(ocTex->texture->image, texPath);
+                        if (imOcclusion.data != NULL) ImageFormat(&imOcclusion, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8);
+                    }
+                    if (hasMR)
+                    {
+                        imMR = LoadImageFromCgltfImage(mrTex->texture->image, texPath);
+                        if (imMR.data != NULL) ImageFormat(&imMR, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8);
+                    }
 
-                        for (int x = 0; x < imRoughness.width; x++)
+                    if ((imOcclusion.data != NULL) || (imMR.data != NULL))
+                    {
+                        if (hasOcclusion && hasMR && (ocTex->texcoord != mrTex->texcoord))
+                            TRACELOG(LOG_WARNING, "MODEL: [%s] Occlusion texture texCoord %i differs from metallic/roughness texCoord %i, composing anyway", fileName, (int)ocTex->texcoord, (int)mrTex->texcoord);
+
+                        if ((imOcclusion.data != NULL) && (imMR.data != NULL) && ((imOcclusion.width != imMR.width) || (imOcclusion.height != imMR.height)))
                         {
-                            for (int y = 0; y < imRoughness.height; y++)
-                            {
-                                Color color = GetImageColor(imMetallicRoughness, x, y);
-
-                                ((unsigned char *)imRoughness.data)[y*imRoughness.width + x] = color.g; // Roughness color channel
-                                ((unsigned char *)imMetallic.data)[y*imMetallic.width + x] = color.b; // Metallic color channel
-                            }
+                            TRACELOG(LOG_WARNING, "MODEL: [%s] Occlusion texture size (%i, %i) differs from metallic/roughness size (%i, %i), resizing occlusion", fileName, imOcclusion.width, imOcclusion.height, imMR.width, imMR.height);
+                            ImageResize(&imOcclusion, imMR.width, imMR.height);
                         }
 
-                        model.materials[j].maps[MATERIAL_MAP_ROUGHNESS].texture = LoadTextureFromImage(imRoughness);
-                        model.materials[j].maps[MATERIAL_MAP_METALNESS].texture = LoadTextureFromImage(imMetallic);
+                        Image imORM = { 0 };
+                        imORM.width = (imMR.data != NULL)? imMR.width : imOcclusion.width;
+                        imORM.height = (imMR.data != NULL)? imMR.height : imOcclusion.height;
+                        imORM.mipmaps = 1;
+                        imORM.format = PIXELFORMAT_UNCOMPRESSED_R8G8B8A8;
+                        imORM.data = RL_MALLOC(imORM.width*imORM.height*4);
 
-                        UnloadImage(imRoughness);
-                        UnloadImage(imMetallic);
-                        UnloadImage(imMetallicRoughness);
+                        // Compose packed ORM image: R = occlusion, G = roughness, B = metalness, A = 255
+                        for (int k = 0; k < imORM.width*imORM.height; k++)
+                        {
+                            ((unsigned char *)imORM.data)[k*4 + 0] = (imOcclusion.data != NULL)? ((unsigned char *)imOcclusion.data)[k*4 + 0] : 255;
+                            ((unsigned char *)imORM.data)[k*4 + 1] = (imMR.data != NULL)? ((unsigned char *)imMR.data)[k*4 + 1] : 255;
+                            ((unsigned char *)imORM.data)[k*4 + 2] = (imMR.data != NULL)? ((unsigned char *)imMR.data)[k*4 + 2] : 255;
+                            ((unsigned char *)imORM.data)[k*4 + 3] = 255;
+                        }
+
+                        model.materials[j].maps[MATERIAL_MAP_ORM].texture = LoadTextureFromImage(imORM);
+                        UnloadImage(imORM);
+
+                        TRACELOG(LOG_INFO, "MODEL: [%s] Material %i: ORM texture composed from separate images", fileName, i);
                     }
+
+                    if (imOcclusion.data != NULL) UnloadImage(imOcclusion);
+                    if (imMR.data != NULL) UnloadImage(imMR);
                 }
 
                 // Load metallic/roughness material properties
@@ -5670,6 +5718,11 @@ static Model LoadGLTF(const char *fileName)
 
                 float metallic = data->materials[i].pbr_metallic_roughness.metallic_factor;
                 model.materials[j].maps[MATERIAL_MAP_METALNESS].value = metallic;
+
+                // Load ambient occlusion strength
+                // NOTE: 0.0 means no occlusion (neutralizes the undefined R channel of the ORM texture)
+                if (hasOcclusion) model.materials[j].maps[MATERIAL_MAP_OCCLUSION].value = ocTex->scale;
+                else model.materials[j].maps[MATERIAL_MAP_OCCLUSION].value = 0.0f;
 
                 // Load normal texture
                 if (data->materials[i].normal_texture.texture)
@@ -5680,17 +5733,9 @@ static Model LoadGLTF(const char *fileName)
                         model.materials[j].maps[MATERIAL_MAP_NORMAL].texture = LoadTextureFromImage(imNormal);
                         UnloadImage(imNormal);
                     }
-                }
 
-                // Load ambient occlusion texture
-                if (data->materials[i].occlusion_texture.texture)
-                {
-                    Image imOcclusion = LoadImageFromCgltfImage(data->materials[i].occlusion_texture.texture->image, texPath);
-                    if (imOcclusion.data != NULL)
-                    {
-                        model.materials[j].maps[MATERIAL_MAP_OCCLUSION].texture = LoadTextureFromImage(imOcclusion);
-                        UnloadImage(imOcclusion);
-                    }
+                    // Load normal map scale factor
+                    model.materials[j].maps[MATERIAL_MAP_NORMAL].value = data->materials[i].normal_texture.scale;
                 }
 
                 // Load emissive texture
@@ -5702,13 +5747,18 @@ static Model LoadGLTF(const char *fileName)
                         model.materials[j].maps[MATERIAL_MAP_EMISSION].texture = LoadTextureFromImage(imEmissive);
                         UnloadImage(imEmissive);
                     }
-
-                    // Load emissive color factor
-                    model.materials[j].maps[MATERIAL_MAP_EMISSION].color.r = (unsigned char)(data->materials[i].emissive_factor[0]*255);
-                    model.materials[j].maps[MATERIAL_MAP_EMISSION].color.g = (unsigned char)(data->materials[i].emissive_factor[1]*255);
-                    model.materials[j].maps[MATERIAL_MAP_EMISSION].color.b = (unsigned char)(data->materials[i].emissive_factor[2]*255);
-                    model.materials[j].maps[MATERIAL_MAP_EMISSION].color.a = 255;
                 }
+
+                // Load emissive color factor
+                model.materials[j].maps[MATERIAL_MAP_EMISSION].color.r = (unsigned char)(data->materials[i].emissive_factor[0]*255);
+                model.materials[j].maps[MATERIAL_MAP_EMISSION].color.g = (unsigned char)(data->materials[i].emissive_factor[1]*255);
+                model.materials[j].maps[MATERIAL_MAP_EMISSION].color.b = (unsigned char)(data->materials[i].emissive_factor[2]*255);
+                model.materials[j].maps[MATERIAL_MAP_EMISSION].color.a = 255;
+
+                // Load KHR_materials_emissive_strength extension (default: 1.0f)
+                float emissiveStrength = 1.0f;
+                if (data->materials[i].has_emissive_strength) emissiveStrength = data->materials[i].emissive_strength.emissive_strength;
+                model.materials[j].params[0] = emissiveStrength;
             }
 
             // Other possible materials not supported by raylib pipeline:
